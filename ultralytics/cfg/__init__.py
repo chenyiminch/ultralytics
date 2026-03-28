@@ -183,6 +183,8 @@ CFG_FRACTION_KEYS = frozenset(
         "mixup",
         "cutmix",
         "copy_paste",
+        "min_bbox_crop",
+        "random_iou_crop",
         "conf",
         "iou",
         "fraction",
@@ -238,6 +240,7 @@ CFG_BOOL_KEYS = frozenset(
         "simplify",
         "nms",
         "profile",
+        "freeze_bn",
         "end2end",
     }
 )

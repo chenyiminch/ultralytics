@@ -1673,6 +1673,195 @@ class LetterBox:
         labels["instances"].add_padding(padw, padh)
         return labels
 
+class MinBBoxCrop:
+    """Crop image to the tightest rectangle enclosing all instances and update labels.
+
+    This transform computes the union of all bounding boxes, crops the image to that rectangle, shifts/clips instance
+    coordinates accordingly, and optionally letterboxes back to the original image shape to keep downstream transforms
+    compatible.
+    """
+
+    def __init__(self, p: float = 0.0, keep_shape: bool = True) -> None:
+        """Initialize MinBBoxCrop.
+
+        Args:
+            p (float): Probability of applying the transform.
+            keep_shape (bool): If True, letterbox the cropped image back to the original (H, W).
+        """
+        self.p = p
+        self.keep_shape = keep_shape
+        self._letterbox = LetterBox()
+
+    def __call__(self, labels: dict[str, Any]) -> dict[str, Any]:
+        """Apply min bounding-box crop to an image and its labels."""
+        if self.p <= 0.0 or random.random() > self.p:
+            return labels
+
+        img = labels["img"]
+        h0, w0 = img.shape[:2]
+        instances0 = labels["instances"]
+        # print(instances0, flush=True)
+        if len(instances0) == 0:
+            return labels
+
+        instances = deepcopy(instances0)
+        instances.convert_bbox(format="xyxy")
+        instances.denormalize(w0, h0)
+
+        b = instances.bboxes
+        x1 = int(np.floor(b[:, 0].min()))
+        y1 = int(np.floor(b[:, 1].min()))
+        x2 = int(np.ceil(b[:, 2].max()))
+        y2 = int(np.ceil(b[:, 3].max()))
+
+        x1 = max(x1, 0)
+        y1 = max(y1, 0)
+        x2 = min(x2, w0)
+        y2 = min(y2, h0)
+
+        if x2 - x1 < 2 or y2 - y1 < 2:
+            return labels
+
+        labels.pop("ratio_pad", None)
+        cropped = img[y1:y2, x1:x2]
+        if cropped.ndim == 2:
+            cropped = cropped[..., None]
+
+        instances.add_padding(-x1, -y1)
+        instances.clip(x2 - x1, y2 - y1)
+        keep = instances.remove_zero_area_boxes()
+        labels["cls"] = labels["cls"][keep]
+        labels["instances"] = instances
+        labels["img"] = cropped
+        labels["resized_shape"] = cropped.shape[:2]
+
+        if self.keep_shape:
+            self._letterbox.new_shape = (h0, w0)
+            labels = self._letterbox(labels)
+
+        return labels
+
+
+class RandomIoUCrop:
+    """Randomly crop image with minimum IoU constraint between crop and boxes."""
+
+    def __init__(
+        self,
+        p: float = 0.0,
+        min_ious: tuple[float, ...] = (0.1, 0.3, 0.5, 0.7, 0.9),
+        trials: int = 50,
+        min_scale: float = 0.3,
+        max_scale: float = 1.0,
+        max_aspect_ratio: float = 2.0,
+        keep_shape: bool = True,
+    ) -> None:
+        """Initialize RandomIoUCrop.
+
+        Args:
+            p (float): Probability of applying the transform.
+            min_ious (tuple[float, ...]): Candidate minimum IoU thresholds to sample from.
+            trials (int): Number of random crop trials before falling back to identity.
+            min_scale (float): Minimum relative crop size vs. original.
+            max_scale (float): Maximum relative crop size vs. original.
+            max_aspect_ratio (float): Maximum allowed crop aspect ratio.
+            keep_shape (bool): If True, letterbox the cropped image back to the original (H, W).
+        """
+        self.p = p
+        self.min_ious = min_ious
+        self.trials = trials
+        self.min_scale = min_scale
+        self.max_scale = max_scale
+        self.max_aspect_ratio = max_aspect_ratio
+        self.keep_shape = keep_shape
+        self._letterbox = LetterBox()
+
+    @staticmethod
+    def _box_iou(boxes: np.ndarray, crop: np.ndarray) -> np.ndarray:
+        boxes = boxes.astype(np.float32)
+        crop = crop.astype(np.float32)
+
+        inter_x1 = np.maximum(boxes[:, 0], crop[0])
+        inter_y1 = np.maximum(boxes[:, 1], crop[1])
+        inter_x2 = np.minimum(boxes[:, 2], crop[2])
+        inter_y2 = np.minimum(boxes[:, 3], crop[3])
+        inter_w = np.maximum(inter_x2 - inter_x1, 0.0)
+        inter_h = np.maximum(inter_y2 - inter_y1, 0.0)
+        inter = inter_w * inter_h
+
+        area_boxes = (boxes[:, 2] - boxes[:, 0]).clip(0) * (boxes[:, 3] - boxes[:, 1]).clip(0)
+        area_crop = (crop[2] - crop[0]) * (crop[3] - crop[1])
+        union = area_boxes + area_crop - inter
+        return inter / (union + 1e-16)
+
+    def __call__(self, labels: dict[str, Any]) -> dict[str, Any]:
+        """Apply RandomIoUCrop to an image and its labels."""
+        if self.p <= 0.0 or random.random() > self.p:
+            return labels
+
+        img = labels["img"]
+        h0, w0 = img.shape[:2]
+        instances0 = labels["instances"]
+        if len(instances0) == 0:
+            return labels
+
+        instances = deepcopy(instances0)
+        instances.convert_bbox(format="xyxy")
+        instances.denormalize(w0, h0)
+
+        min_iou = random.choice(self.min_ious) if len(self.min_ious) else 0.0
+        b = instances.bboxes
+        centers = (b[:, 0:2] + b[:, 2:4]) * 0.5
+
+        for _ in range(self.trials):
+            scale = random.uniform(self.min_scale, self.max_scale)
+            new_w = int(w0 * scale)
+            new_h = int(h0 * scale)
+            if new_w < 2 or new_h < 2:
+                continue
+
+            ar = new_w / (new_h + 1e-16)
+            if ar < 1 / self.max_aspect_ratio or ar > self.max_aspect_ratio:
+                continue
+
+            left = random.randint(0, w0 - new_w)
+            top = random.randint(0, h0 - new_h)
+            crop = np.array([left, top, left + new_w, top + new_h], dtype=np.float32)
+
+            iou = self._box_iou(b, crop)
+            if iou.max() < min_iou:
+                continue
+
+            inside = (
+                (centers[:, 0] > crop[0])
+                & (centers[:, 0] < crop[2])
+                & (centers[:, 1] > crop[1])
+                & (centers[:, 1] < crop[3])
+            )
+            if not inside.any():
+                continue
+
+            labels.pop("ratio_pad", None)
+            cropped = img[top : top + new_h, left : left + new_w]
+            if cropped.ndim == 2:
+                cropped = cropped[..., None]
+
+            instances = instances[inside]
+            cls = labels["cls"][inside]
+            instances.add_padding(-left, -top)
+            instances.clip(new_w, new_h)
+            keep = instances.remove_zero_area_boxes()
+
+            labels["img"] = cropped
+            labels["resized_shape"] = cropped.shape[:2]
+            labels["instances"] = instances
+            labels["cls"] = cls[keep]
+
+            if self.keep_shape:
+                self._letterbox.new_shape = (h0, w0)
+                labels = self._letterbox(labels)
+            return labels
+
+        return labels
 
 class CopyPaste(BaseMixTransform):
     """CopyPaste class for applying Copy-Paste augmentation to image datasets.
@@ -2433,6 +2622,14 @@ def v8_transforms(dataset, imgsz: int, hyp: IterableSimpleNamespace, stretch: bo
                 mode=hyp.copy_paste_mode,
             )
         )
+    pre_transform.append(MinBBoxCrop(p=getattr(hyp, "min_bbox_crop", 0.0), keep_shape=True))
+    pre_transform.append(
+        RandomIoUCrop(
+            p=getattr(hyp, "random_iou_crop", 0.0),
+            min_ious=tuple(getattr(hyp, "random_iou_crop_min_ious", (0.1, 0.3, 0.5, 0.7, 0.9))),
+            keep_shape=True,
+        )
+    )
     flip_idx = dataset.data.get("flip_idx", [])  # for keypoints augmentation
     if dataset.use_keypoints:
         kpt_shape = dataset.data.get("kpt_shape", None)
